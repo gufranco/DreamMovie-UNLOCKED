@@ -1,0 +1,24 @@
+{
+  "name": "dreammovie-unlocked",
+  "version": "0.0.0-semantically-released",
+  "private": true,
+  "description": "Release tooling for the DreamMovie UNLOCKED patch. The project itself is SH4 assembly and Python; this manifest exists only so semantic-release and Dependabot have something to run against.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gufranco/DreamMovie-UNLOCKED.git"
+  },
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "test": "python3 -m pytest tests -q"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "7.0.0",
+    "@semantic-release/commit-analyzer": "13.0.1",
+    "@semantic-release/git": "11.0.1",
+    "@semantic-release/github": "12.0.9",
+    "@semantic-release/release-notes-generator": "14.1.1",
+    "conventional-changelog-conventionalcommits": "10.4.0",
+    "semantic-release": "25.0.9"
+  },
+  "packageManager": "pnpm@11.24.0"
+}
