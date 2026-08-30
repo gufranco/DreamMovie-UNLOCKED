@@ -34,7 +34,7 @@ DreamMovie "UNLOCKED" removes the proprietary IR dongle requirement from the Dre
   - [Finding the Real Binary](#finding-the-real-binary)
 - [Teaching an Old Player New Tricks](#teaching-an-old-player-new-tricks)
   - [Controller Mapping](#controller-mapping)
-  - [Writing a Maple Bus Protocol Swap in 138 Bytes](#writing-a-maple-bus-protocol-swap-in-138-bytes)
+  - [Writing a Maple Bus Protocol Swap in 304 Bytes](#writing-a-maple-bus-protocol-swap-in-304-bytes)
 - [Going Deeper: Code Caves and SH4 Assembly](#going-deeper-code-caves-and-sh4-assembly)
   - [Where to Put New Code in a Binary You Cannot Recompile](#where-to-put-new-code-in-a-binary-you-cannot-recompile)
   - [The VMU Icon Problem](#the-vmu-icon-problem)
@@ -42,6 +42,12 @@ DreamMovie "UNLOCKED" removes the proprietary IR dongle requirement from the Dre
 - [Cleanup and Enhancements](#cleanup-and-enhancements)
   - [Fixing the "Engrish"](#fixing-the-engrish)
   - [Better Default Picture Settings](#better-default-picture-settings)
+- [Reliability Fixes in 1.1](#reliability-fixes-in-11)
+  - [The boot guard was applied in only one place](#the-boot-guard-was-applied-in-only-one-place)
+  - [The analog stick was sampled twice per frame](#the-analog-stick-was-sampled-twice-per-frame)
+  - [The VMU icon write could hang the console](#the-vmu-icon-write-could-hang-the-console)
+  - [The VMU response buffer was misaligned](#the-vmu-response-buffer-was-misaligned)
+  - [What is still open](#what-is-still-open)
 - [Building the Disc: The CDI Patching Pipeline](#building-the-disc-the-cdi-patching-pipeline)
 - [What DreamMovie Still Cannot Do](#what-dreammovie-still-cannot-do)
 
@@ -49,10 +55,17 @@ DreamMovie "UNLOCKED" removes the proprietary IR dongle requirement from the Dre
 
 ## Current Version
 
-DreamMovie "UNLOCKED" is currently at version [1.0](https://github.com/DerekPascarella/DreamMovie-UNLOCKED/releases/download/1.0/DreamMovie.UNLOCKED.v1.0.cdi).
+DreamMovie "UNLOCKED" is currently at version [1.1](DreamMovie.UNLOCKED.v1.1.cdi).
 
 ## Changelog
 
+- **Version 1.1 (2026-08-30)**
+  - Input translation no longer runs before the first Maple transfer completes. Buttons are active-low, so the zeroed response buffer read as every button held at once during the first frames after boot.
+  - Analog stick direction is now sampled once per frame instead of being read twice from the live DMA buffer, so the emitted bitmask and the auto-repeat timer can no longer disagree within a single frame.
+  - The VMU icon transfer no longer spins waiting for the Maple bus. It retries on the next frame instead, removing an unbounded wait that had no timeout.
+  - The VMU response buffer is aligned to 32 bytes, matching the alignment the controller buffers already used.
+  - Documentation corrected against the shipped binary. See [Reliability Fixes in 1.1](#reliability-fixes-in-11).
+  - Patching tools rewritten around an ISO 9660 name lookup instead of a content-signature search that could silently patch the wrong texture. Every write is now verified before it reaches disk, and the tools ship with a test suite. See [`custom_tools/README.md`](custom_tools/README.md).
 - **Version 1.0 (2026-04-05)**
   - Initial public release.
   - Dongle check fully bypassed.
@@ -74,7 +87,7 @@ DreamMovie "UNLOCKED" is currently at version [1.0](https://github.com/DerekPasc
 
 ### Controls
 
-Users must connect their controller in Port A for DreamMovie to recognize it (see more in the [Writing a Maple Bus Protocol Swap in 138 Bytes](#writing-a-maple-bus-protocol-swap-in-138-bytes) section).
+Users must connect their controller in Port A for DreamMovie to recognize it (see more in the [Writing a Maple Bus Protocol Swap in 304 Bytes](#writing-a-maple-bus-protocol-swap-in-304-bytes) section).
 
 For information on how the original IR remote has been mapped to a standard Dreamcast controller, see the [Controller Mapping](#controller-mapping) section.
 
@@ -321,26 +334,28 @@ The IR remote has 13 functional buttons (excluding PBC, which is dead code anywa
 | **Analog Left** | Rewind (press or hold) |
 | **Analog Right** | Fast-forward (press or hold) |
 
-### Writing a Maple Bus Protocol Swap in 138 Bytes
+### Writing a Maple Bus Protocol Swap in 304 Bytes
 
-The replacement lives at address `0x8c01ee2a` (file offset `0x1862A`), occupying exactly 138 bytes of what used to be the dongle response decoder. Instead of XOR-decoding a cryptographic response, it reads raw controller data from the Maple DMA response buffer.
+The translation routine lives at address `0x8c01ee74` (file offset `0x18674`), occupying 304 bytes of code plus a 28-byte literal pool in what used to be the dongle response decoder. Instead of XOR-decoding a cryptographic response, it reads raw controller data from the Maple DMA response buffer.
+
+Every poll copies response word 2, which carries the digital buttons and both analog triggers, into a snapshot at `0x8C098200`. The translation routine reads that snapshot rather than the live DMA buffer, so a transfer landing mid-frame cannot change the value under it.
 
 Here is the core of the translation logic, in SH4 assembly:
 
 ```asm
-; Read controller response and invert (active-low to active-high)
-mov.l  @(0x08,r4),r0      ; r0 = response buffer pointer
-mov.l  @(0x8,r0),r3       ; r3 = response word 2 (buttons + triggers)
-not    r3,r3              ; invert: active-low -> active-high
-shlr16 r3                 ; shift button bits to lower 16
-mov    #0,r1              ; r1 = IR bitmask accumulator (starts at 0)
+; Read the button snapshot. Buttons are active-low, so a set bit means
+; released and there is no need to invert the word first.
+mov.l  @(disp,PC),r4      ; r4 = 0x8C098200 (snapshot base)
+mov.l  @r4,r1             ; r1 = buttons + triggers
+mov    r1,r0
+mov    #0,r2              ; r2 = IR bitmask accumulator (starts at 0)
 
-; Example: D-Up (bit 4) -> IR bitmask 0x0800
-mov    r3,r0
-tst    #0x10,r0           ; test D-Up bit
-bt     skip_dup           ; skip if not pressed
-mov.w  @(disp,PC),r2      ; r2 = 0x0800 (IR Up/Prev Track bitmask)
-or     r2,r1              ; accumulate into IR bitmask
+; Example: D-Up (bit 4) -> IR bitmask 0x400000
+tst    #0x10,r0           ; T = 1 when the bit is clear, meaning pressed
+bf     skip_dup           ; bit set, so not pressed: skip
+mov    #64,r3
+shll16 r3                 ; r3 = 0x400000
+or     r3,r2              ; accumulate into IR bitmask
 
 skip_dup:
 ; ... repeat for each of the button mappings ...
@@ -352,14 +367,29 @@ To make this work, two other patches are also needed.
 
 The dongle handshake function (`FUN_8c01ed58`) normally scans all four controller ports looking for a device that responds with `0x20888888` (the dongle's device ID). A standard controller will never respond with this, so the handshake is stubbed to **hardcode Port A (users must connect their controller to the first port)**.
 
-The challenge generator (`FUN_8c01ef20`) is replaced entirely. Instead of building a cryptographic challenge with random keys and bit interleaving, it sends a standard Maple "Get Condition" command:
+The challenge generator is replaced entirely by a polling routine at `0x8c01ed7c`. Instead of building a cryptographic challenge with random keys and bit interleaving, it programs the Maple registers once and then sends a standard "Get Condition" command every frame.
+
+Values below are shown as they sit in memory, little-endian, which is what a patcher actually writes. Reverse the bytes to read them as Maple wire fields.
 
 ```
-Frame word 0: 0x09200001  (Get Condition, Port A, 1 data word)
-Frame word 1: 0x00000001  (Function type = Controller)
+Command table +0x00: 0x80000002  (last entry, 3 transfer words)
+Command table +0x04: 0x0C0993E0  (receive buffer, physical, 32-byte aligned)
+Frame word 0:        0x01002009  (cmd 0x09 Get Condition, recipient 0x20 = port A, 1 data word)
+Frame word 1:        0x01000000  (function type = controller)
 ```
 
-This is the exact same command the Dreamcast BIOS sends when polling a controller. The response comes back with button states in word 2, which our translation code then converts.
+One-time register setup, guarded by a null check on the send-buffer pointer:
+
+```
+SB_MSYS   (0xA05F6C80) = 0xC3500000   timeout 50000, sending rate 0
+SB_MDAPRO (0xA05F6C8C) = 0x6155404F   security code plus a range covering all 16 MB
+SB_MDTSEL (0xA05F6C10) = 0x00000000   software trigger
+SB_MDEN   (0xA05F6C14) = 0x00000001   enable
+```
+
+This is the same command the Dreamcast BIOS sends when polling a controller. Response word 2 carries the digital buttons and both analog triggers and is copied into the snapshot at `0x8C098200`. Response word 3 carries the analog stick axes.
+
+Before triggering a new transfer the routine checks `SB_MDST` (`0xA05F6C18`) and returns without polling if a transfer is still running, so it never blocks the frame.
 
 ---
 
@@ -378,7 +408,10 @@ Below is a map of all such code caves.
 | Cave 1 | `0x8c01ec8c` | `0x1848C` | 128 bytes | VMU icon wrapper (52B) + auto-advance wrapper (56B) |
 | Cave 2 | `0x8c01ed30` | `0x18530` | 24 bytes | Flag byte storage + padding |
 | Cave 3 | `0x8c01ed60` | `0x18560` | 28 bytes | Trampoline code |
-| Cave 4 | `0x8c01efc0` | `0x187C0` | 252 bytes | VMU DMA command block + icon bitmap |
+| Cave 5 | `0x8c01ee34` | `0x18634` | 64 bytes | Pre-transfer guard (44B) + 20 bytes still free |
+| Cave 4 | `0x8c01efc0` | `0x187C0` | 252 bytes | VMU DMA command block + icon bitmap + response buffer |
+
+Cave 5 was a leftover debug routine that printed two hex words through a `%08X %08X` format string. Nothing referenced it, so it was reclaimed in 1.1.
 
 The old challenge generator body alone freed up 275 bytes of contiguous space. Combined with the stubbed handshake and watchdog functions, there was enough room for an entirely new feature: VMU icon support!
 
@@ -394,16 +427,20 @@ So I went lower. Much lower.
 
 The solution was to build a raw Maple DMA Block Write command by hand, embed it directly in the binary, and trigger it with a one-shot wrapper. The complete 212-byte DMA command block sits in Cave 4 and includes:
 
+Values are shown as stored in memory, little-endian.
+
 | Offset | Contents |
 |---|---|
-| `+0x00` | Receive buffer pointer (physical address) |
-| `+0x04` | `0x00000000` (padding) |
+| `+0x00` | `0x80000033` (DMA control word: last entry, 51 transfer words) |
+| `+0x04` | `0x0C01F0A0` (receive buffer, physical, 32-byte aligned) |
 | `+0x08` | `0x3200010C` (frame header: 50 data words, Port A to VMU slot 1, cmd = Block Write) |
-| `+0x0C` | `0x00000004` (function type: LCD) |
+| `+0x0C` | `0x04000000` (function type: LCD) |
 | `+0x10` | `0x00000000` (partition 0, block 0) |
 | `+0x14` | 192 bytes of icon bitmap data (48x32, 1 bit per pixel) |
 
-The wrapper function in Cave 1 checks a one-shot flag byte (in Cave 2), and on the very first frame of execution, writes the DMA start address to the Maple DMA control register (`0xA05F6C04`), sets the trigger bit (`0xA05F6C18`), and clears the flag so it never fires again. One raw DMA transaction, no SDK functions, no library initialization. The icon appears on the VMU and stays there.
+The receive buffer sits in the 28 bytes of dead space between the end of the bitmap and the live `FUN_8c01f0bc`. A Block Write acknowledgement is a single header word, so it fits with room to spare. In 1.0 that pointer was `0x0C01F094`, which is 20 bytes off a 32-byte boundary while every other Maple buffer in the patch was aligned. It was moved to the next boundary in 1.1.
+
+The wrapper function in Cave 1 checks a one-shot flag byte (in Cave 2). When the flag is clear it reads `SB_MDST` and returns immediately if a transfer is already running, so the icon write simply retries on the next frame. Otherwise it writes the DMA start address to the Maple DMA control register (`0xA05F6C04`), sets the trigger bit (`0xA05F6C18`), and sets the flag so it never fires again. One raw DMA transaction, no SDK functions, no library initialization. The icon appears on the VMU and stays there.
 
 Getting the command byte right was its own adventure. The initial implementation used command `0x0B` (Block Read). Seven failed test iterations later, I spoke with Chris, who set me straight on some Maple protocol details that I was horribly misunderstanding: Block Write is command `0x0C`, not `0x0B`! A one-digit mistake cost me hours of debugging.
 
@@ -437,12 +474,13 @@ The fix is a 56-byte wrapper function at `0x8c01ecc0` (Cave 1), inserted into th
 ; Called every frame via trampoline at 0x8c01ed60
 
 sts.l  pr,@-r15              ; save return address
-bsr    FUN_8c01ec8c          ; call VMU wrapper first (piggyback)
+mov.l  @(vmu_wrapper),r0     ; r0 = 0x8c01ec8c
+jsr    @r0                   ; call VMU wrapper first (piggyback)
 nop
 
 mov.l  @(controller_data),r0
-mov.l  @r0,r0                ; r0 = raw controller data at 0x8C098200
-tst    r0,r0                 ; is it zero? (DMA hasn't run yet on frame 1)
+mov.l  @r0,r0                ; r0 = button snapshot at 0x8C098200
+tst    r0,r0                 ; is it zero? (no transfer has landed yet)
 bt     .done                 ; if zero, skip (prevents false trigger on boot)
 
 tst    #0x04,r0              ; test A button (bit 2, active-low: 0 = pressed)
@@ -450,10 +488,12 @@ bf     .done                 ; not pressed, skip
 
 mov.l  @(player_struct),r0
 mov.l  @r0,r0                ; r0 = player struct pointer
-mov.l  @(0x08,r0),r1         ; r1 = state word
-mov.w  @(mask_0800),r2       ; r2 = 0xF7FF (inverse of 0x0800)
-and    r2,r1                 ; clear bit 0x800 (open the gate)
-mov.l  r1,@(0x08,r0)         ; write back
+mov.l  @(0x08,r0),r3         ; r3 = state word
+mov    #8,r1
+shll8  r1                    ; r1 = 0x0800
+not    r1,r1                 ; r1 = 0xFFFFF7FF
+and    r1,r3                 ; clear bit 0x800 (open the gate)
+mov.l  r3,@(0x08,r0)         ; write back
 
 .done:
 lds.l  @r15+,pr              ; restore return address
@@ -497,6 +537,87 @@ Users can still adjust this setting through the OSD menus. The new default simpl
 
 ---
 
+## Reliability Fixes in 1.1
+
+Version 1.0 shipped working. A later audit of the shipped `MSL.OUT`, disassembled at base `0x8c006800` rather than read from these notes, turned up four defects. All four are fixed in 1.1, which changes 85 bytes and leaves the file size untouched.
+
+### The boot guard was applied in only one place
+
+The Auto-Advance Saga above describes a real bug and a real fix: on the first frames after boot the response buffer is still zero, buttons are active-low, and zero therefore means every button held at once. The guard that catches it was added to the auto-advance wrapper and to nothing else.
+
+The translation routine reads the same buffer and had no such check. Its first two instructions went straight from the load into `tst #16,r0`, so during those frames it produced a bitmask with every button set, and the rising-edge computation that follows turned all of them into fresh presses. The analog path had the same hole one level deeper: a zeroed axis byte is a full-left deflection, which fires rewind and starts the auto-repeat timer.
+
+The fix is a 44-byte guard in Cave 5. The old entry point now lands there, and it either falls through to the translation routine or, when no transfer has landed yet, returns an empty bitmask after clearing the edge state and the analog repeat counters:
+
+```asm
+mov.l  @(snapshot),r4        ; r4 = 0x8C098200
+mov.l  @r4,r1
+tst    r1,r1
+bt     .no_data
+mov.l  @(translate),r0       ; r0 = 0x8c01ee74
+jmp    @r0
+nop
+
+.no_data:
+mov    #0,r0
+mov.l  r0,@(4,r4)            ; current mask
+mov.l  r0,@(8,r4)            ; previous mask
+mov.l  r0,@(12,r4)           ; edge mask
+mov    r4,r3
+add    #16,r3
+mov.b  r0,@r3                ; analog repeat counter
+mov.b  r0,@(1,r3)            ; analog previous direction
+rts
+nop
+```
+
+One case survives by design and is worth stating plainly. A snapshot of exactly zero is also what a controller reports when every button is held with both triggers released, so that input still reads as "no data". It is not a reachable hand position, and 1.0 already made the same trade in the auto-advance wrapper.
+
+### The analog stick was sampled twice per frame
+
+The stick direction was read straight from the DMA receive buffer at two separate points, once to build the bitmask and once to drive the auto-repeat timer. That buffer is uncached and a transfer can land between the two reads, so a single call could emit "left" while the repeat timer recorded "right" or "centred".
+
+The first read now stashes the axis byte in `r6` and the second reads it back, so both halves of the routine see one sample. The freed instruction slot came from folding `mov #-64,r3` and `extu.b r3,r3` into a single literal load, using a duplicate `0x8C099BE8` entry that the literal pool was carrying twice.
+
+### The VMU icon write could hang the console
+
+The icon wrapper waited for the Maple bus with a spin loop that had no iteration cap and no timeout:
+
+```asm
+poll:
+mov.l  @r2,r0                ; r2 = SB_MDST
+tst    r0,r0
+bf     poll                  ; spins forever if the bus never goes idle
+```
+
+The dongle watchdog this patch removed had a two-second timeout. Its replacement had nothing. The loop is now a single check that returns and leaves the one-shot flag clear, so the write retries on the next frame instead of blocking inside one:
+
+```asm
+mov.l  @r2,r0
+tst    r0,r0
+bf     .done                 ; bus busy, try again next frame
+```
+
+### The VMU response buffer was misaligned
+
+Maple receive buffers are 32-byte aligned. The controller send and receive buffers both were. The VMU response pointer was `0x0C01F094`, which is 20 bytes off a boundary. It is now `0x0C01F0A0`, still inside the same dead region and still clear of `FUN_8c01f0bc` by 28 bytes.
+
+### How 1.1 was verified
+
+Every patched instruction was disassembled and read back, encodings and branch displacements were recomputed, and the rebuilt image was checked sector by sector: 231 of 231 for `MSL.OUT`, 257 of 257 for each texture, and 4378 of 4378 Mode 2 Form 1 sectors carrying a valid EDC and both ECC parities.
+
+Beyond that, both images were booted in Flycast against a real BIOS dump. Patched 1.1 reaches the title screen and holds there, which exercises the parts a static read cannot reach: `MSL.OUT` loads, the dongle bypass still passes, the redirected entry point runs through the new guard into the translation routine, and the patched `LOGO.PVR` renders. Unmodified 1.0 was booted the same way as a control and behaves identically.
+
+Two notes on that run. Flycast's high-level BIOS replacement, `reios`, cannot boot this disc at all and restarts in a loop, because it follows the stock path through the decoy `1ST_READ.BIN` rather than the disc's own bootstrap. That happens identically on an unpatched 1.0 image, so it says nothing about the patch. And booting to the title screen does not exercise the analog sampling fix or the VMU icon path, which need controller input and a VCD loaded.
+
+### What is still open
+
+The icon write fires once and never inspects the response, so a VMU inserted after boot does not get an icon. Checking the acknowledgement needs more room than Cave 1 has left, and the failure is cosmetic.
+
+The title screen still reads "UNLOCKED v1.0". That string is pixels inside `LOGO.PVR`, not text in `MSL.OUT`, so it needs the texture edited and re-injected through step 2 of the pipeline.
+
+---
+
 ## Building the Disc: The CDI Patching Pipeline
 
 All of my attempts to rebuild the CDI disc image from scratch (extracting files, modifying them, remastering a new image) produced discs that would not boot. Whether this was due to additional protection mechanisms in the disc structure, subtle sector layout requirements, or something else entirely, the rebuilt images were simply not functional.
@@ -505,10 +626,18 @@ I will say though that my high-level analysis of DreamMovie's `IP.BIN` reveals `
 
 You see, good hacking to me *usually* means taking the path of least resistance. As such, the solution was to skip rebuilding the disc image entirely, and instead patch the original CDI image in-place. Four Python scripts handle the complete pipeline (available here in this repository for the curious):
 
-- **`1 - Patch MSL.OUT.py`** locates the `MSL.OUT` file inside the CDI, identifies the sector structure, and then replaces it with the patched version sector-by-sector. Sub-headers and EDC/ECC regions in each sector are left untouched at this stage.
-- **`2 - Patch LOGO.PVR.py`** finds the 524,320 byte `LOGO.PVR` texture in the CDI and replaces it in-place across 257 Mode 2 Form 1 sectors.
-- **`3 - Patch FLAG.PVR.py`** uses the same approach described above for `FLAG.PVR`.
-- **`4 - Fix ECC.py`** comes in after all three files have been patched, recomputing the EDC (CRC-32) and ECC (Reed-Solomon) checksums for every modified sector. This step walks all Mode 2 Form 1 sectors in the image, checks whether the stored EDC matches the data, and recalculates both EDC and ECC parity for any sector that has been touched. Without this step, some disc burning software has the potential to correct errors and effectively undo all of my modifications.
+- **`1 - Patch MSL.OUT.py`** reads `DreamMovie.cdi`, replaces `MSL.OUT` sector by sector, and writes a new timestamped image. Sub-headers and EDC/ECC regions are left untouched at this stage.
+- **`2 - Patch LOGO.PVR.py`** replaces the 524,320 byte `LOGO.PVR` texture across 257 Mode 2 Form 1 sectors of the newest patched image.
+- **`3 - Patch FLAG.PVR.py`** does the same for `FLAG.PVR`.
+- **`4 - Fix ECC.py`** runs last, recomputing the EDC (CRC-32) and ECC (Reed-Solomon) checksums for every sector whose stored EDC no longer matches its data. Without this step, some disc burning software treats the edited sectors as damaged and "corrects" them, undoing the patch.
+
+All four share `dreammovie.py`, and `custom_tools/README.md` carries the sector layout, the identity rules, and how to run the tests.
+
+Files are located by walking the ISO 9660 filesystem and looking the name up in the root directory. Through 1.0 they were found by searching for content signatures and taking the second match, which relied on `BACK.PVR` and `DISK.PVR` sorting ahead of `LOGO.PVR` and `FLAG.PVR`. That worked on this disc, but one unexpected sub-header byte anywhere in the target extent was enough to shrink the candidate list to a single entry, at which point the script patched the sibling texture and exited zero. A name lookup cannot fail that way.
+
+Nothing is written until the name resolves to exactly one file, the size recorded in the directory matches the replacement, every sector of the extent is Mode 2 Form 1 and inside the image, and the data area starts with the expected signature. Every write is verified in memory before it reaches disk, so a rejected patch leaves the previous image intact.
+
+`artifacts.manifest.json` records size, CRC32, SHA-1, and SHA-256 for every file the pipeline touches. The source disc is never distributed here and its digest is not yet recorded, so only its length is enforced. Anyone holding a verified vanilla dump can close that gap by filling the field in.
 
 The entire pipeline runs in seconds.
 
