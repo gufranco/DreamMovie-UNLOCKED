@@ -12,6 +12,11 @@ DreamMovie "UNLOCKED" removes the proprietary IR dongle requirement from the Dre
 
 - [Current Version](#current-version)
 - [Changelog](#changelog)
+- [Changes in This Fork](#changes-in-this-fork)
+  - [The SH4 patches](#the-sh4-patches)
+  - [The patching tools](#the-patching-tools)
+  - [Documentation corrections](#documentation-corrections)
+  - [Repository](#repository)
 - [Credits](#credits)
 - [How to Use](#how-to-use)
   - [Controls](#controls)
@@ -73,6 +78,216 @@ DreamMovie "UNLOCKED" is currently at version [1.1](DreamMovie.UNLOCKED.v1.1.cdi
   - VMU LCD icon display on boot.
   - OSD text and texture cleanup.
   - Improved default picture settings.
+
+## Changes in This Fork
+
+Upstream is [DerekPascarella/DreamMovie-UNLOCKED](https://github.com/DerekPascarella/DreamMovie-UNLOCKED) at version 1.0. This fork changes 85 bytes of `MSL.OUT`, rewrites the patching tools, and corrects the parts of this document that did not match the shipped binary. What follows is the complete difference.
+
+| Area | 1.0 | This fork |
+|---|---|---|
+| Boot-time input guard | auto-advance wrapper only | translation routine and analog path as well |
+| Analog sampling | twice per frame from the live DMA buffer | once, held in `r6` |
+| VMU icon wait | unbounded spin on `SB_MDST` | single check, retries next frame |
+| VMU response buffer | `0x0C01F094`, 20 bytes off alignment | `0x0C01F0A0`, 32-byte aligned |
+| File lookup inside the CDI | second `GBIX` match, by sort order | ISO 9660 root directory, by name |
+| Sub-header test | `== 0x08` in steps 1 to 3, masked in step 4 | masked everywhere |
+| Write ordering | steps 2 and 3 wrote, then verified | verified in memory, then written |
+| Extent bounds | unchecked | refused when outside the image |
+| Step 4 post-write check | 10 sectors | every repaired sector |
+| Artifact identity | none | `artifacts.manifest.json`, SHA-256 decides |
+| Tests | none | 28 |
+| Tool size | 874 lines across four scripts | 142 lines of entry points plus a 434-line library |
+| CI | none | tests on every push, plus a guard against committing a disc image |
+| Releases | manual | semantic-release from Conventional Commits |
+| Dependency updates | none | Dependabot for Actions, npm and pip |
+
+### The SH4 patches
+
+Seven regions change. Byte counts below are the differing bytes only, so a two-byte instruction whose low half is unchanged counts as one. Addresses are RAM at load base `0x8c006800`; file offsets are into `MSL.OUT`.
+
+#### 1. Bound the VMU icon wait
+
+`0x8C01EC9C`, file `0x1849C`, 1 byte, `FC` to `06`.
+
+```asm
+; Before. The displacement points back to 0x8c01ec98, so the routine spins
+; on SB_MDST until the Maple bus reports idle. Nothing bounds the loop, and
+; the dongle watchdog that this patch set removed was the only timeout the
+; binary had. A bus that never clears hangs the console on the first frame.
+
+8c01ec96  07 d2   mov.l  @(0x07,PC),r2   ; r2 = 0xA05F6C18, SB_MDST
+8c01ec98  22 60   mov.l  @r2,r0          ; read DMA status
+8c01ec9a  08 20   tst    r0,r0           ; T = 1 when the bus is idle
+8c01ec9c  fc 8b   bf     0x8c01ec98      ; busy: branch back, forever
+
+; After. Same test, branch forward to the rts instead. The one-shot flag at
+; 0x8c01ed30 is left clear, so the write is attempted again next frame.
+
+8c01ec9c  06 8b   bf     0x8c01ecac      ; busy: return, retry next frame
+```
+
+#### 2. Route the translation entry through a guard
+
+`0x8C01ED50`, file `0x18550`, 1 byte, `74` to `34`.
+
+This literal feeds the `jmp` that the dead dongle-decoder entry uses to reach the controller translation routine.
+
+```asm
+8c01ed48  01 d0   mov.l  @(0x01,PC),r0   ; r0 = translation entry point
+8c01ed4a  2b 40   jmp    @r0
+8c01ed4c  09 00   nop
+
+8c01ed50          .long  0x8C01EE74      ; before: straight into the routine
+8c01ed50          .long  0x8C01EE34      ; after:  through the guard below
+```
+
+#### 3. The pre-transfer guard
+
+`0x8C01EE34`, file `0x18634`, 61 bytes. The space was a debug routine that formatted two words through `%08X %08X` and that nothing referenced.
+
+```asm
+; Buttons are active-low, so an all-zero snapshot means every button held.
+; That is the state of the buffer before the first Maple transfer lands.
+; The guard either hands control to the real routine or reports no input.
+
+8c01ee34  08 d4   mov.l  @(0x08,PC),r4   ; r4 = 0x8C098200, button snapshot
+8c01ee36  42 61   mov.l  @r4,r1          ; r1 = buttons and triggers
+8c01ee38  18 21   tst    r1,r1           ; T = 1 when no transfer has landed
+8c01ee3a  02 89   bt     0x8c01ee42      ; nothing yet: report an idle pad
+8c01ee3c  07 d0   mov.l  @(0x07,PC),r0   ; r0 = 0x8C01EE74
+8c01ee3e  2b 40   jmp    @r0             ; tail-jump into the translation
+8c01ee40  09 00   nop                    ; delay slot
+
+; No data. Clear every piece of state the translation routine would have
+; written, so the first real frame sees a clean edge history rather than a
+; phantom release of fifteen buttons.
+
+8c01ee42  00 e0   mov    #0,r0
+8c01ee44  01 14   mov.l  r0,@(4,r4)      ; current IR bitmask
+8c01ee46  02 14   mov.l  r0,@(8,r4)      ; previous IR bitmask
+8c01ee48  03 14   mov.l  r0,@(12,r4)     ; rising-edge bitmask
+8c01ee4a  43 63   mov    r4,r3
+8c01ee4c  10 73   add    #16,r3          ; r3 = 0x8C098210
+8c01ee4e  00 23   mov.b  r0,@r3          ; analog auto-repeat counter
+8c01ee50  31 80   mov.b  r0,@(1,r3)      ; analog previous direction
+8c01ee52  0b 00   rts                    ; r0 is 0, the empty bitmask
+8c01ee54  09 00   nop
+
+8c01ee56  09 00   nop                    ; pad to 4-byte literal alignment
+8c01ee58          .long  0x8C098200      ; snapshot base
+8c01ee5c          .long  0x8C01EE74      ; translation routine
+8c01ee60          .zero  20              ; unused cave space
+```
+
+Register use stays inside the caller-saved set, `r0` through `r4`, and the routine makes no call, so `PR` is untouched.
+
+#### 4. Sample the analog stick once
+
+`0x8C01EF00`, file `0x18700`, 14 bytes.
+
+The axis byte was read from the uncached DMA receive buffer here and again at `0x8C01EF24`. A transfer landing between the two reads let the emitted direction and the auto-repeat timer disagree inside one frame.
+
+```asm
+; Before.
+
+8c01eefc  33 50   mov.l  @(12,r3),r0     ; r0 = recv[3], analog word
+8c01eefe  0c 60   extu.b r0,r0           ; r0 = X axis
+8c01ef00  40 e3   mov    #64,r3
+8c01ef02  06 33   cmp/hi r0,r3           ; T = 64 > X, stick pushed left
+8c01ef04  01 8b   bf     0x8c01ef0a
+8c01ef06  2c d3   mov.l  @(0x2c,PC),r3   ; r3 = 0x200, rewind
+8c01ef08  3b 22   or     r3,r2
+8c01ef0a  c0 e3   mov    #-64,r3         ; two instructions to build 0xC0
+8c01ef0c  3c 63   extu.b r3,r3
+
+; After. Stashing the axis in r6 costs one slot, recovered by loading 0xC0
+; from a literal instead of building it. The literal slot at 0x8c01efb4 was
+; free because the pool held 0x8C099BE8 twice.
+
+8c01ef00  03 66   mov    r0,r6           ; hold the X axis for the repeat timer
+8c01ef02  40 e3   mov    #64,r3
+8c01ef04  06 33   cmp/hi r0,r3
+8c01ef06  01 8b   bf     0x8c01ef0c
+8c01ef08  2b d3   mov.l  @(0x2b,PC),r3   ; r3 = 0x200, rewind
+8c01ef0a  3b 22   or     r3,r2
+8c01ef0c  29 d3   mov.l  @(0x29,PC),r3   ; r3 = 0xC0, from the freed literal
+```
+
+#### 5. Reuse the held sample
+
+`0x8C01EF24`, file `0x18724`, 8 bytes.
+
+```asm
+; Before. A second trip to the live receive buffer.
+
+8c01ef24  23 d3   mov.l  @(0x23,PC),r3   ; r3 = &0x8C099BE8
+8c01ef26  32 63   mov.l  @r3,r3          ; r3 = 0xAC0993E0, recv buffer
+8c01ef28  33 50   mov.l  @(12,r3),r0     ; r0 = recv[3], re-read
+8c01ef2a  0c 60   extu.b r0,r0
+
+; After. The value from the first read, so both halves see one sample.
+
+8c01ef24  63 60   mov    r6,r0
+8c01ef26  09 00   nop
+8c01ef28  09 00   nop
+8c01ef2a  09 00   nop
+```
+
+#### 6. Repurpose the duplicated literal
+
+`0x8C01EFB4`, file `0x187B4`, 4 bytes.
+
+```asm
+8c01efb0          .long  0x8C099BE8      ; still read by 0x8c01eef8
+8c01efb4          .long  0x8C099BE8      ; before: duplicate, only reader removed
+8c01efb4          .long  0x000000C0      ; after:  right-deflection threshold
+```
+
+#### 7. Align the VMU response buffer
+
+`0x8C01EFC4`, file `0x187C4`, 1 byte, `94` to `A0`.
+
+Word `+0x04` of the Maple command block in Cave 4 is the physical receive pointer. Every other Maple buffer in the patch set is 32-byte aligned; this one was not.
+
+```asm
+8c01efc0          .long  0x80000033      ; last entry, 51 transfer words
+8c01efc4          .long  0x0C01F094      ; before: 20 bytes off a boundary
+8c01efc4          .long  0x0C01F0A0      ; after:  aligned, 28 bytes of headroom
+8c01efc8          .long  0x3200010C      ; 50 data words, Block Write to A1
+8c01efcc          .long  0x04000000      ; function type LCD
+```
+
+Both addresses sit in the dead region between the icon bitmap and the live `FUN_8c01f0bc`. A Block Write acknowledgement is one word, so 28 bytes is enough.
+
+### The patching tools
+
+The four numbered scripts kept their names and their order. Everything under them changed.
+
+Locating a file no longer depends on sort order. Steps 2 and 3 used to scan for `GBIX` headers matching a pixel format and take the second hit, which worked because `BACK.PVR` and `DISK.PVR` happen to precede `LOGO.PVR` and `FLAG.PVR` on this disc. When the candidate list came back with one entry the script printed a warning and patched it anyway, and that single entry is by construction the sibling texture. Setting the end-of-file bit on one sub-header is enough to trigger it, because steps 1 to 3 compared the sub-header to `0x08` exactly while step 4 masked with `0x28` correctly. Files are now found by reading the ISO 9660 primary volume descriptor, deriving the logical-to-physical LBA offset from the sector that identifies itself as the root extent, and looking the name up.
+
+Four conditions must hold before any byte is written: the name resolves to one file, the size in the directory record matches the replacement, every sector of the extent is Mode 2 Form 1 and inside the image, and the data area carries the expected signature, `SDRV` or `GBIX`. Steps 2 and 3 previously wrote the file to disk and verified afterwards, so a failed verification left a corrupt image behind and `exit 1`. Verification now runs against the in-memory buffer, which puts it before the write rather than after.
+
+Step 4 re-reads every sector it repaired instead of a ten-sector sample, and refuses to write at all if any sector fails to become self-consistent.
+
+`artifacts.manifest.json` records size, CRC32, SHA-1 and SHA-256 for every file the pipeline reads or produces. SHA-256 decides; the other three are published for cross-referencing against community databases. The source disc is user-supplied and is not distributed here, so only its length is enforced, derived from the fact that patching never changes file length. Its SHA-256 field is `null` and filling it in is the most useful thing a holder of an original disc can contribute.
+
+Shared logic moved into `dreammovie.py`. `find_patched_cdi` had been copy-pasted three times and the two texture scripts were 200 lines each differing in eighteen. Ordering by modification time was replaced by ordering by filename, which is already chronological and survives a file copy.
+
+### Documentation corrections
+
+Five statements in this document did not describe the shipped binary:
+
+- The translation routine was given as 138 bytes at `0x8c01ee2a`. It is 304 bytes at `0x8c01ee74`, plus a 28-byte literal pool. `0x8c01ee2a` falls inside the literal `0x01002009` and nothing references it.
+- The published translation assembly used `not r3,r3`, a `shlr16`, and `bt` to skip. The binary contains none of those and tests active-low bits directly with `bf`.
+- The Cave 4 table was shifted by one word. It described `+0x00` as the receive pointer and `+0x04` as padding; `+0x00` is the DMA control word `0x80000033` and `+0x04` is the receive pointer. The control word was not mentioned.
+- Frame constants were given in wire order in one place and stored order in another, so two of the three would be written backwards by anyone following along.
+- The auto-advance listing loaded its mask from a literal pool. The binary computes it with `mov #8`, `shll8`, `not`.
+
+### Repository
+
+`.gitignore` now covers disc images, which were previously untracked but unignored, and CI fails the build if one is ever committed. `custom_tools/README.md` holds the sector layout, the identity rules and the test instructions that used to live in per-script header comments. The EDC and ECC routines carry an SPDX header recording that they derive from `ecm.c` by Neill Corlett under GPL-3.0.
+
+---
 
 ## Credits
 
@@ -369,7 +584,7 @@ The dongle handshake function (`FUN_8c01ed58`) normally scans all four controlle
 
 The challenge generator is replaced entirely by a polling routine at `0x8c01ed7c`. Instead of building a cryptographic challenge with random keys and bit interleaving, it programs the Maple registers once and then sends a standard "Get Condition" command every frame.
 
-Values below are shown as they sit in memory, little-endian, which is what a patcher actually writes. Reverse the bytes to read them as Maple wire fields.
+Values below are shown as they sit in memory, little-endian, which is the form a patcher writes. Reverse the bytes to read them as Maple wire fields.
 
 ```
 Command table +0x00: 0x80000002  (last entry, 3 transfer words)
@@ -539,13 +754,13 @@ Users can still adjust this setting through the OSD menus. The new default simpl
 
 ## Reliability Fixes in 1.1
 
-Version 1.0 shipped working. A later audit of the shipped `MSL.OUT`, disassembled at base `0x8c006800` rather than read from these notes, turned up four defects. All four are fixed in 1.1, which changes 85 bytes and leaves the file size untouched.
+Disassembling the shipped `MSL.OUT` at base `0x8c006800` turned up four defects. All four are fixed in 1.1, which changes 85 bytes and leaves the file length untouched.
 
 ### The boot guard was applied in only one place
 
-The Auto-Advance Saga above describes a real bug and a real fix: on the first frames after boot the response buffer is still zero, buttons are active-low, and zero therefore means every button held at once. The guard that catches it was added to the auto-advance wrapper and to nothing else.
+The Auto-Advance Saga above describes this failure and fixes it in one place. On the first frames after boot the response buffer is still zero, buttons are active-low, and zero therefore means every button held at once. The guard that catches it went into the auto-advance wrapper and nowhere else.
 
-The translation routine reads the same buffer and had no such check. Its first two instructions went straight from the load into `tst #16,r0`, so during those frames it produced a bitmask with every button set, and the rising-edge computation that follows turned all of them into fresh presses. The analog path had the same hole one level deeper: a zeroed axis byte is a full-left deflection, which fires rewind and starts the auto-repeat timer.
+The translation routine reads the same buffer and had no such check. Its first two instructions went straight from the load into `tst #16,r0`, so during those frames it produced a bitmask with every button set, and the rising-edge computation that follows turned all of them into fresh presses. The analog path has the same hole: a zeroed axis byte is a full-left deflection, which fires rewind and starts the auto-repeat timer.
 
 The fix is a 44-byte guard in Cave 5. The old entry point now lands there, and it either falls through to the translation routine or, when no transfer has landed yet, returns an empty bitmask after clearing the edge state and the analog repeat counters:
 
@@ -571,7 +786,7 @@ rts
 nop
 ```
 
-One case survives by design and is worth stating plainly. A snapshot of exactly zero is also what a controller reports when every button is held with both triggers released, so that input still reads as "no data". It is not a reachable hand position, and 1.0 already made the same trade in the auto-advance wrapper.
+One case survives by design. A snapshot of exactly zero is also what a controller reports when every button is held with both triggers released, so that input still reads as "no data". It is not a reachable hand position, and 1.0 already made the same trade in the auto-advance wrapper.
 
 ### The analog stick was sampled twice per frame
 
@@ -590,7 +805,7 @@ tst    r0,r0
 bf     poll                  ; spins forever if the bus never goes idle
 ```
 
-The dongle watchdog this patch removed had a two-second timeout. Its replacement had nothing. The loop is now a single check that returns and leaves the one-shot flag clear, so the write retries on the next frame instead of blocking inside one:
+The dongle watchdog this patch removed had a two-second timeout; the replacement had none. The loop is now a single check that returns and leaves the one-shot flag clear, so the write retries on the next frame instead of blocking inside one:
 
 ```asm
 mov.l  @r2,r0
@@ -606,9 +821,9 @@ Maple receive buffers are 32-byte aligned. The controller send and receive buffe
 
 Every patched instruction was disassembled and read back, encodings and branch displacements were recomputed, and the rebuilt image was checked sector by sector: 231 of 231 for `MSL.OUT`, 257 of 257 for each texture, and 4378 of 4378 Mode 2 Form 1 sectors carrying a valid EDC and both ECC parities.
 
-Beyond that, both images were booted in Flycast against a real BIOS dump. Patched 1.1 reaches the title screen and holds there, which exercises the parts a static read cannot reach: `MSL.OUT` loads, the dongle bypass still passes, the redirected entry point runs through the new guard into the translation routine, and the patched `LOGO.PVR` renders. Unmodified 1.0 was booted the same way as a control and behaves identically.
+Both images were then booted in Flycast against a real BIOS dump. Patched 1.1 reaches the title screen and holds there, which exercises the parts a static read cannot reach: `MSL.OUT` loads, the dongle bypass still passes, the redirected entry point runs through the new guard into the translation routine, and the patched `LOGO.PVR` renders. Unmodified 1.0 was booted the same way as a control and behaves identically.
 
-Two notes on that run. Flycast's high-level BIOS replacement, `reios`, cannot boot this disc at all and restarts in a loop, because it follows the stock path through the decoy `1ST_READ.BIN` rather than the disc's own bootstrap. That happens identically on an unpatched 1.0 image, so it says nothing about the patch. And booting to the title screen does not exercise the analog sampling fix or the VMU icon path, which need controller input and a VCD loaded.
+Flycast's high-level BIOS replacement, `reios`, cannot boot this disc at all and restarts in a loop, because it follows the stock path through the decoy `1ST_READ.BIN` rather than the disc's own bootstrap. That happens identically on an unpatched 1.0 image, so it says nothing about the patch. And booting to the title screen does not exercise the analog sampling fix or the VMU icon path, which need controller input and a VCD loaded.
 
 ### What is still open
 
@@ -633,7 +848,7 @@ You see, good hacking to me *usually* means taking the path of least resistance.
 
 All four share `dreammovie.py`, and `custom_tools/README.md` carries the sector layout, the identity rules, and how to run the tests.
 
-Files are located by walking the ISO 9660 filesystem and looking the name up in the root directory. Through 1.0 they were found by searching for content signatures and taking the second match, which relied on `BACK.PVR` and `DISK.PVR` sorting ahead of `LOGO.PVR` and `FLAG.PVR`. That worked on this disc, but one unexpected sub-header byte anywhere in the target extent was enough to shrink the candidate list to a single entry, at which point the script patched the sibling texture and exited zero. A name lookup cannot fail that way.
+Files are located by walking the ISO 9660 filesystem and looking the name up in the root directory. Through 1.0 they were found by searching for content signatures and taking the second match, which relied on `BACK.PVR` and `DISK.PVR` sorting ahead of `LOGO.PVR` and `FLAG.PVR`. That worked on this disc. One unexpected sub-header byte anywhere in the target extent shrank the candidate list to a single entry, and the script then patched the sibling texture and exited zero. A name lookup has no such failure mode.
 
 Nothing is written until the name resolves to exactly one file, the size recorded in the directory matches the replacement, every sector of the extent is Mode 2 Form 1 and inside the image, and the data area starts with the expected signature. Every write is verified in memory before it reaches disk, so a rejected patch leaves the previous image intact.
 
