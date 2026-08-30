@@ -1,0 +1,55 @@
+{
+  "schema": 1,
+  "purpose": "Identity for every file the patch pipeline reads or produces. SHA-256 decides accept or reject. CRC32 and SHA-1 are published for cross-referencing against community databases and never decide anything.",
+  "artifacts": {
+    "source_disc": {
+      "role": "user-supplied",
+      "filename": "DreamMovie.cdi",
+      "canonical_form": "Raw CDI, headerless Mode 2 Form 1 sectors of 2336 bytes, data track at file alignment 96. Digest covers the whole file as it sits on disk.",
+      "size": 29273385,
+      "sha256": null,
+      "provenance": "Size is derived, not measured: the pipeline rewrites sector payloads in place and never changes file length, so the released image fixes the source length. The digest is not recorded because no verified vanilla dump was available when this manifest was written. Supply one and fill in sha256 to turn the size check into a real identity check.",
+      "redistribution": "Never commit, vendor, cache, or link to this file. It carries the original commercial software."
+    },
+    "payloads": {
+      "MSL.OUT": {
+        "role": "authored-here",
+        "signature": "SDRV",
+        "size": 472076,
+        "crc32": "EB837455",
+        "sha1": "ebc0715221812f1e088406aaf7fa26bd01abbf2e",
+        "sha256": "3227c28317a376c5ce7166a1a3f5af9d62db5aa977da3a3d3c8291ef1cef3b22"
+      },
+      "LOGO.PVR": {
+        "role": "authored-here",
+        "signature": "GBIX",
+        "size": 524320,
+        "crc32": "0D89D3AE",
+        "sha1": "82ffc2c727070a8df03f3d6146457fdcaf043081",
+        "sha256": "8b3602d1de751991fa43f8dd607d491fe5cc05a9988de9091594b6ba84d7be0f"
+      },
+      "FLAG.PVR": {
+        "role": "authored-here",
+        "signature": "GBIX",
+        "size": 524320,
+        "crc32": "574589B3",
+        "sha1": "f5b03b3181ceb50125f1728ffae94ab1002bfdcd",
+        "sha256": "71b24aafef0ff9f52c4436bd1531babe896b4f1b5e7420b485912f831402acec"
+      }
+    },
+    "releases": {
+      "1.0": {
+        "size": 29273385,
+        "crc32": "F991A488",
+        "sha1": "4442ff60c2f4f40e2a656fca620ebf8bb8a5fcfa",
+        "sha256": "634ac4f47a34dbfa0a187fc974414c5d7d468a942de7b24d285889abe3ebb391"
+      },
+      "1.1": {
+        "size": 29273385,
+        "crc32": "6F1A8A78",
+        "sha1": "9b1854dc144b356749bf0e75bed82428ea65e2e8",
+        "sha256": "9abadb72ed7f9c3f3feb482e138f9ab82bacf4aeab9a9c209ce7d9b238b34951"
+      }
+    }
+  }
+}
