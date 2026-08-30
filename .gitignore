@@ -1,0 +1,19 @@
+# Disc images are never committed. They carry the original commercial
+# software, they cannot be regenerated from this repository alone, and a
+# commit is permanent even after the file is deleted.
+*.cdi
+*.gdi
+*.iso
+*.cue
+*.bin
+!custom_tools/MSL.OUT
+
+# Intermediate output from the patching pipeline.
+DreamMovie (Patched *).cdi
+
+# Local editor and OS noise.
+.DS_Store
+__pycache__/
+*.pyc
+
+node_modules/
