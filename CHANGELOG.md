@@ -2,6 +2,16 @@
 
 Disc images are attached to each GitHub release and are never committed to this repository.
 
+## [1.1.1](https://github.com/gufranco/DreamMovie-UNLOCKED/compare/v1.1.0...v1.1.1) (2026-12-16)
+
+### Fixes
+
+* **deps:** bump vulnerable transitive packages ([1f6b20e](https://github.com/gufranco/DreamMovie-UNLOCKED/commit/1f6b20ef7c6bac1bed86f0eb7c549f958e0639d2))
+
+### Documentation
+
+* document every change this fork makes to the original ([74d4994](https://github.com/gufranco/DreamMovie-UNLOCKED/commit/74d4994d57e08f8be3668f063f4ae117b1ae898f))
+
 ## [1.1.0](https://github.com/gufranco/DreamMovie-UNLOCKED/compare/v1.0.0...v1.1.0) (2026-08-30)
 
 ### Features
